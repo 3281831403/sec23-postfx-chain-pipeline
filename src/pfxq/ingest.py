@@ -1,37 +1,42 @@
 """Intake for raw effect pass descriptor lines.
 
-The collector that hands these lines over already drops most of the junk
-upstream, so intake stays forgiving: a line that splits into six segments is
-kept, and a number that does not parse becomes zero rather than costing the
-whole effect pass.  Downstream stages assume the six documented segments are present.
+A descriptor line has six ``|`` separated fields::
 
-A pass that arrives with an unusable extent or a tap count outside the budget envelope has to be refused, because the graph is executed verbatim.
+    name|kind|w|h|taps|us
 
-Each line is charged one unit for the split plus one unit per segment
-normalised, so a normal line costs three units.
+The collector upstream is not trusted: a line is accepted only when every
+field is well formed and inside the documented envelope, because the graph is
+executed verbatim.  Anything else is dropped and accounted under a short
+reason code.
+
+Each raw line is charged one unit for the split; the index charges one more
+unit for every accepted pass it files.
 """
 
 from __future__ import annotations
+
+import re
 
 from . import Meter
 
 KINDS = ("blur", "bloom", "grade", "flare")
 
+NAME_RE = re.compile(r"[a-z][a-z0-9_-]{1,15}\Z")
+DIGITS_RE = re.compile(r"[0-9]{1,7}\Z")
+
+W_MIN, W_MAX = 128, 7680
+H_MIN, H_MAX = 128, 4320
+TAPS_MIN, TAPS_MAX = 200, 80000
+US_MIN, US_MAX = 1000, 3600000
+
 
 def clean_kind(kind):
     """Normalise a pass spelling for display."""
-    return kind.strip()
+    return kind.strip().lower()
 
 
 def _bump(reasons, code):
     reasons[code] = reasons.get(code, 0) + 1
-
-
-def _number(text):
-    try:
-        return int(text)
-    except ValueError:
-        return 0
 
 
 def parse_lines(lines, meter=None):
@@ -50,17 +55,50 @@ def parse_lines(lines, meter=None):
         if len(parts) != 6:
             _bump(reasons, "bad_fields")
             continue
-        meter.charge(2)
-        name, kind, w_text, h_text, rate_text, span_text = parts
+        name, kind, w_text, h_text, taps_text, us_text = parts
+
+        if not NAME_RE.match(name):
+            _bump(reasons, "bad_name")
+            continue
+        kind = clean_kind(kind)
+        if kind not in KINDS:
+            _bump(reasons, "bad_kind")
+            continue
+        if not (
+            DIGITS_RE.match(w_text)
+            and DIGITS_RE.match(h_text)
+            and DIGITS_RE.match(taps_text)
+            and DIGITS_RE.match(us_text)
+        ):
+            _bump(reasons, "bad_number")
+            continue
+
+        width = int(w_text)
+        height = int(h_text)
+        taps = int(taps_text)
+        span = int(us_text)
+        if width % 2 or height % 2:
+            _bump(reasons, "bad_extent")
+            continue
+        if not (W_MIN <= width <= W_MAX and H_MIN <= height <= H_MAX):
+            _bump(reasons, "bad_extent")
+            continue
+        if not (TAPS_MIN <= taps <= TAPS_MAX):
+            _bump(reasons, "bad_taps")
+            continue
+        if not (US_MIN <= span <= US_MAX):
+            _bump(reasons, "bad_span")
+            continue
+
         records.append(
             {
                 "id": len(records),
                 "name": name,
-                "pass": clean_kind(kind),
-                "w": _number(w_text),
-                "h": _number(h_text),
-                "taps": _number(rate_text),
-                "us": _number(span_text),
+                "pass": kind,
+                "w": width,
+                "h": height,
+                "taps": taps,
+                "us": span,
             }
         )
     return records, reasons

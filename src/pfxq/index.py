@@ -1,24 +1,28 @@
 """Score estimates and per tier postings.
 
-Every accepted effect pass is filed under each target 渲染档, so a request can
-walk the short list for its 渲染档 instead of the whole library.  The
-estimate is the percentage of the target taps that reaches the screen, worked
-out from the taps the target receives.
+Every accepted effect pass is filed under each render tier it can feed, so a
+request can walk the short, pre-ordered list for its tier instead of the whole
+library.  A pass can only be scheduled at a render target no larger than the
+extent it was authored at.
 
-A pass can only be scheduled at a render target no larger than the extent it was authored at.
+The score of a pass at a tier is the percentage of the target taps that reaches
+the screen: taps are capped at the tier rate, the taps-per-point unit of the
+tier divides them, and the result is clamped to ``SCORE_MAX``.  Postings are
+kept in answer order (best score first, name ascending on ties) so an answer is
+a prefix of the posting list.
 
-Serialisation writes the whole structure out as JSON with one space of
-indentation: easy to inspect by hand, which matters while the tier table is
-still moving.  A revision stamp is written on every call so a stale payload can
-be told from a fresh one.
+Serialisation writes the structure as compact JSON and compresses it, so the
+payload is deterministic: the same index always yields byte-identical output
+and a payload read back re-serialises to the same bytes.
 
-One unit is charged per effect pass and 渲染档 placement.
+One unit is charged per filed effect pass; the per tier placements belong to
+the same filing.
 """
 
 from __future__ import annotations
 
-import itertools
 import json
+import zlib
 
 from . import Meter
 
@@ -36,8 +40,6 @@ SCORE_MAX = 1000
 
 _MAGIC = "PFX1"
 
-_WRITES = itertools.count(1)
-
 
 def unit_of(tier):
     """How much taps one score point costs at this target."""
@@ -45,8 +47,13 @@ def unit_of(tier):
 
 
 def score_of(record, tier):
-    """Predicted score for one effect pass at one 渲染档."""
-    return round(200 + 6 * ((tier["rate"] * 1000) / unit_of(tier)), 3)
+    """Predicted score for one effect pass at one render tier."""
+    unit = unit_of(tier)
+    taps = record["taps"] if record["taps"] < tier["rate"] else tier["rate"]
+    value = 200 + 6 * ((taps * 1000) // unit)
+    if value < 0:
+        return 0
+    return value if value < SCORE_MAX else SCORE_MAX
 
 
 def feeds(record, tier):
@@ -63,32 +70,45 @@ def _structure(records, postings):
     }
 
 
+def _ordered(records, tier):
+    rows = [
+        (score_of(record, tier), record["name"], record["id"])
+        for record in records
+        if feeds(record, tier)
+    ]
+    rows.sort(key=lambda row: (-row[0], row[1]))
+    return [record_id for _, _, record_id in rows]
+
+
 def build(records, meter=None):
-    """File every effect pass under every 渲染档; one unit per placement."""
+    """File every effect pass under every tier it feeds."""
     meter = meter if meter is not None else Meter()
-    postings = {tier["name"]: [] for tier in TIERS}
-    for record in records:
-        for tier in TIERS:
-            meter.charge(1)
-            postings[tier["name"]].append(record["id"])
+    for _record in records:
+        meter.charge(1)
+    postings = {tier["name"]: _ordered(records, tier) for tier in TIERS}
     return _structure(records, postings)
 
 
 def serialize(index):
-    """Write the index out as bytes."""
+    """Write the index out as deterministic bytes."""
     payload = {
         "magic": _MAGIC,
-        "revision": next(_WRITES),
         "records": index["records"],
         "postings": index["postings"],
     }
-    return json.dumps(payload, indent=1).encode("utf-8")
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return zlib.compress(raw, 9)
 
 
 def deserialize(data):
     """Rebuild an index from :func:`serialize` output."""
-    payload = json.loads(data.decode("utf-8"))
+    payload = json.loads(zlib.decompress(data).decode("utf-8"))
     if payload.get("magic") != _MAGIC:
         raise ValueError("unknown index payload")
-    postings = {name: list(ids) for name, ids in payload["postings"].items()}
-    return _structure(payload["records"], postings)
+    records = []
+    for position, raw in enumerate(payload["records"]):
+        record = dict(raw)
+        record["id"] = position
+        records.append(record)
+    postings = {name: [int(record_id) for record_id in ids] for name, ids in payload["postings"].items()}
+    return _structure(records, postings)
