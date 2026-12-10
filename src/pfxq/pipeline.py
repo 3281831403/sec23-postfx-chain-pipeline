@@ -1,14 +1,18 @@
 """End to end wiring.
 
-``build`` turns a batch of descriptor lines into the state every later call works
-against; ``plan`` answers one request; ``summarize`` and ``text`` expose the run
-summary.
+``build`` turns a batch of descriptor lines into the state every later call
+works against; ``plan`` answers one request; ``summarize`` and ``text`` expose
+the run summary.
 
-The pass batch is taken in once and every later chain request works against the same resolved structure.
+The batch is taken in once.  Intake splits the whole batch in a single pass and
+charges one unit per raw line; accepted passes are then filed into the index,
+which charges one unit per pass and one per posting.  Every later chain request
+works against the same resolved structure.
 
-The intake is fed one line at a time so a very large batch never has to be
-materialised twice, which keeps peak memory flat when the collector replays a
-busy frame.
+``plan`` validates a request before it reaches any stage.  A valid request adds
+one chain and the returned hit count; an invalid one returns
+``{"ok": False, "reason": ...}`` and leaves every counter, cache entry and
+payload untouched.
 """
 
 from __future__ import annotations
@@ -26,15 +30,8 @@ DEFAULT_CAPACITY = 8
 def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
     """Build the state for a batch of descriptor lines."""
     meter = meter if meter is not None else Meter()
-    records = []
-    reasons = {}
-    for line in lines:
-        kept, dropped = ingest_mod.parse_lines([line], meter=meter)
-        records.extend(kept)
-        for code, count in dropped.items():
-            reasons[code] = reasons.get(code, 0) + count
-    for position, record in enumerate(records):
-        record["id"] = position
+    lines = list(lines)
+    records, reasons = ingest_mod.parse_lines(lines, meter=meter)
     index_obj = index_mod.build(records, meter=meter)
     return {
         "capacity": capacity,
@@ -43,8 +40,8 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
         "cache": cache_mod.Cache(capacity),
         "meter": Meter(),
         "stats": {
-            "accepted": len(lines),
-            "rejected": 0,
+            "accepted": len(records),
+            "rejected": len(lines) - len(records),
             "reject_reasons": reasons,
             "chains": 0,
             "hits": 0,
@@ -54,6 +51,9 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
 
 def plan(state, spec):
     """Answer one request; ``{"ok": bool, ...}``."""
+    ok, reason = query_mod.validate(spec)
+    if not ok:
+        return {"ok": False, "reason": reason}
     hits = query_mod.run(state["index"], state["cache"], spec, meter=state["meter"])
     state["stats"]["chains"] += 1
     state["stats"]["hits"] += len(hits)
